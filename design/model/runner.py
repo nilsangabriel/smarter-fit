@@ -6,12 +6,11 @@ import random
 from modelLoader import PredictionModule
 from assessment import PostureAssessment
 
+random.seed()
+
 class SmartFit:
-    def __init__(self, input_dir, account_user, model_checkpoint, output_base):
+    def __init__(self, input_dir):
         self.input_dir = input_dir
-        self.account_user = account_user
-        self.model_checkpoint = model_checkpoint
-        self.output_base = output_base
 
         self.file_name = list()
 
@@ -35,7 +34,7 @@ class SmartFit:
 
         pred_arr = []
         segment_frames = []
-        segment_duration_sec = 2.0  # Duration for each clip, 2 for good measure na lang
+        segment_duration_sec = 3.0  # Duration for each clip, 2 for good measure na lang
         segment_frame_count = int(segment_duration_sec * fps)
         current_frame = 0
 
@@ -98,25 +97,25 @@ class SmartFit:
         return max(set(arr), key=arr.count)
 
     def run(self):
-        random.seed(0)
-        latest_video_file = self.get_latest_video()
+
+        latest_video_file = self.input_dir # Uncomment for testing only, direct file mismo
+        #latest_video_file = self.get_latest_video()
         #print(f"Latest video found: {latest_video_file}")
 
-        user_output_folder = os.path.join(self.output_base, self.account_user)
-        os.makedirs(user_output_folder, exist_ok=True)
         video_filename = os.path.basename(latest_video_file)
         
-        temp_output_video_path = os.path.join(user_output_folder, f"temp_file_{video_filename}")
+        temp_output_video_path = f"temp_file_{video_filename}"
+        
+        self.process_video(latest_video_file, temp_output_video_path)
+        most_predicted = self.renameFile(self.file_name)
+        new_output_video_path = f"{most_predicted}_{random.randint(0,9999)}.mp4"
 
-        # For a much more cleaner removal, para walang error
-        try:
-            self.process_video(latest_video_file, temp_output_video_path)
-            most_predicted = self.renameFile(self.file_name)
-            new_output_video_path = os.path.join(user_output_folder, f"{random.randint(0,9999)}_{most_predicted}.mp4")
+        os.rename(temp_output_video_path, new_output_video_path)
+        #print(f"Processed video saved to: {new_output_video_path}")
+        
+        # For a much more cleaner removal, para walang error like "directory not found" gaun
+        if os.path.exists(temp_output_video_path):
+            os.remove(temp_output_video_path) # Remove temp after checking
 
-            os.rename(temp_output_video_path, new_output_video_path)
-            #print(f"Processed video saved to: {new_output_video_path}")
-        finally:
-            if os.path.exists(temp_output_video_path):
-                os.remove(temp_output_video_path) # Remove temp
+        return new_output_video_path
 
