@@ -11,25 +11,37 @@ import requests, time
 from mainApp import Window1
 
 class VideoThread(QThread):
-    def __init__(self, filename):
+    def __init__(self):
         super().__init__()
-        self.filename = filename
         self._run_flag = True
+        self.frames = []  # Store frames in array
 
     def run(self):
-        cap = cv2.VideoCapture(1) # Change to 0 or 1, depende sa camera mo
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out = cv2.VideoWriter(self.filename, fourcc, 30.0, (1280, 720))
+        cap = cv2.VideoCapture(1)  # Change to 0 or 1, depending on your camera
         while self._run_flag:
             ret, frame = cap.read()
             if ret:
-                out.write(frame)
+                self.frames.append(frame.copy())  # Store frame in array ule (make a copy to be safe baka lang)
             else:
                 break
-            time.sleep(50)  
+            time.sleep(0.033) # For a smoother video
         cap.release()
-        out.release()
         cv2.destroyAllWindows()
+
+    def save_video(self, filename):
+        if not self.frames:
+            return False
+        
+        height, width = self.frames[0].shape[:2]
+        fourcc = cv2.VideoWriter_fourcc(*'XVID')
+        out = cv2.VideoWriter(filename, fourcc, 30.0, (width, height))
+        
+        # Write all stored frames to file
+        for frame in self.frames:
+            out.write(frame)
+        
+        out.release()
+        return True
 
     def stop(self):
         self._run_flag = False
@@ -62,9 +74,7 @@ class Window2(QMainWindow):
             self.lcdNumber.display(self.formatTime(self.timerValue))
         else:
             self.timer.stop()
-            if self.video_thread is not None:
-                self.video_thread.stop()
-                self.video_thread = None
+            self.saveAndStopVideo()
 
     def sync_timer():
         while True:
@@ -93,8 +103,8 @@ class Window2(QMainWindow):
         self.lcdNumber.display(self.formatTime(self.timerValue))
         self.timer.start(1000)
 
-        video_filename = f"video_{random.randint(0, 99999)}.mp4"
-        self.video_thread = VideoThread(video_filename)
+        # Start video recording when called
+        self.video_thread = VideoThread()
         self.video_thread.start()
 
         # Sync with Raspberry Pi API
@@ -106,18 +116,18 @@ class Window2(QMainWindow):
                 print(f"⚠️ Failed to start timer: {response.json()}")
         except Exception as e:
             print(f"❌ Error while starting timer: {e}")
-        
+    
     @pyqtSlot()
     def stopTimer(self):
         self.startButton.show()
         self.stopButton.hide()
+        self.timer.stop()
+        
+        self.saveAndStopVideo()
+        
+        # Reset timer display
         self.timerValue = 90
         self.lcdNumber.display(self.formatTime(self.timerValue))
-        self.timer.stop()
-
-        if self.video_thread is not None:
-            self.video_thread.stop()
-            self.video_thread = None
 
          # Sync with Raspberry Pi API
         try:
@@ -129,8 +139,31 @@ class Window2(QMainWindow):
         except Exception as e:
             print(f"❌ Error while stopping timer: {e}")
 
+    
+    def saveAndStopVideo(self):
+        if self.video_thread is not None:
+            # Generate random filename
+            video_filename = f"video_{random.randint(0, 99999)}.avi"
+            
+            # Stop recording first
+            self.video_thread.stop()
+            
+            # Then save the video
+            success = self.video_thread.save_video(video_filename)
+            if success:
+                print(f"Video saved to {video_filename}")
+            else:
+                print("Failed to save video, no frames captured")
+            
+            self.video_thread = None
+
     @pyqtSlot()
     def returnToMain(self):
+        # Stop all instances of video capture, gg ule sa memoey yan
+        if self.video_thread is not None:
+            self.video_thread.stop()
+            self.video_thread = None
+
         """Close the recording window and return to the main application."""
         try:
             # Notify the API that the user is logging out
