@@ -3,16 +3,25 @@ import glob
 import cv2
 import imageio
 import random
+import mediapipe as mp
 from modelLoader import PredictionModule
 from assessment import PostureAssessment
+from detectPerson import PersonDetectionModule  # Import the new module
 
 random.seed()
 
 class SmartFit:
     def __init__(self, input_dir):
         self.input_dir = input_dir
-
         self.file_name = list()
+        
+        # Initialize MediaPipe pose detection for drawing
+        self.mp_pose = mp.solutions.pose
+        self.mp_drawing = mp.solutions.drawing_utils
+        self.mp_drawing_styles = mp.solutions.drawing_styles
+        
+        # Initialize the person detection module
+        self.person_detector = PersonDetectionModule()
 
     def get_latest_video(self):
         # Search for all .mp4 files in the directory
@@ -22,11 +31,25 @@ class SmartFit:
         latest_video = max(video_files, key=os.path.getmtime)
         return latest_video
 
+    def draw_landmarks(self, image, pose_landmarks):
+        """Draw pose landmarks on the image if available"""
+        if pose_landmarks:
+            # Draw the pose landmarks on the image
+            self.mp_drawing.draw_landmarks(
+                image,
+                pose_landmarks,
+                self.mp_pose.POSE_CONNECTIONS,
+                landmark_drawing_spec=self.mp_drawing.DrawingSpec(color=(255, 255, 255), thickness=2, circle_radius=1),
+                connection_drawing_spec=self.mp_drawing.DrawingSpec(color=(255, 255, 255), thickness=2))
+                
+        return image
+
     def process_video(self, input_video_path, output_video_path):
         reader = imageio.get_reader(input_video_path)
         meta_data = reader.get_meta_data()
         fps = meta_data['fps']
-        writer = imageio.get_writer(output_video_path, fps=fps)
+        output_fps = min(22, fps)
+        writer = imageio.get_writer(output_video_path, fps=output_fps)
 
         # Initialize class modules
         pred_module = PredictionModule()
@@ -34,72 +57,109 @@ class SmartFit:
 
         pred_arr = []
         segment_frames = []
-        segment_duration_sec = 3.0  # Duration for each clip, 2 for good measure na lang
+        segment_landmarks = []  # Store landmarks for each frame in segment
+        segment_detection_status = []  # Store detection status for each frame
+        segment_bboxes = []  # Store bounding boxes for each frame
+        
+        segment_duration_sec = 2.0  # Duration for each clip
         segment_frame_count = int(segment_duration_sec * fps)
         current_frame = 0
+        skipped_segments = 0
 
         # Process video frame-by-frame using imageio
         for frame in reader:
+            # Convert to BGR for OpenCV processing
+            frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            
+            # Detect person in the frame
+            person_detected, bbox, pose_landmarks = self.person_detector.detect_person(frame_bgr)
+            
+            # Store original frame, detection status, bbox, and landmarks
             segment_frames.append(frame)
+            segment_detection_status.append(person_detected)
+            segment_bboxes.append(bbox)
+            segment_landmarks.append(pose_landmarks)
+            
             current_frame += 1
 
             if len(segment_frames) == segment_frame_count:
-                start_sec = (current_frame - len(segment_frames)) / fps
-                end_sec = start_sec + segment_duration_sec
-
-                # Predict action based on the current segment
-                predicted_action = pred_module.predict(input_video_path, start_sec, end_sec)
-                pred_arr.append(predicted_action) # Append predictions
-
-                # Use the middle frame for posture assessment
-                rep_frame = segment_frames[len(segment_frames) // 2]
-                feedback = posture_assessor.get_landmarks(rep_frame, predicted_action)
+                # Check if person was detected in majority of frames in this segment
+                person_detected_count = sum(segment_detection_status)
+                person_detected_majority = person_detected_count > (segment_frame_count / 2)
                 
+                if person_detected_majority:
+                    start_sec = (current_frame - len(segment_frames)) / fps
+                    end_sec = start_sec + segment_duration_sec
 
-                # Annotate each frame in the segment with action and feedback text
-                for frm in segment_frames:
-                    frm_bgr = cv2.cvtColor(frm, cv2.COLOR_RGB2BGR)
-                    cv2.putText(frm_bgr, f"Action: {predicted_action}", (30, 30),
-                                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2, cv2.LINE_AA)
+                    # Predict action based on the current segment
+                    predicted_action = pred_module.predict(input_video_path, start_sec, end_sec)
+                    pred_arr.append(predicted_action)  # Append predictions
+
+                    # Use the middle frame for posture assessment
+                    mid_idx = len(segment_frames) // 2
+                    rep_frame = segment_frames[mid_idx]
                     
-                    cv2.putText(frm_bgr, f"Feedback: {feedback}", (30, 70),
-                                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2, cv2.LINE_AA)
+                    # Only perform posture assessment if person was detected in this frame
+                    if segment_detection_status[mid_idx]:
+                        feedback = posture_assessor.get_landmarks(rep_frame, predicted_action)
+                    else:
+                        feedback = ["No person detected", "N/A", "N/A"]
+                else:
+                    predicted_action = "No Action"
+                    feedback = ["No person detected", "N/A", "N/A"]
+                    skipped_segments += 1
+                
+                # Annotations on each frames
+                for i, frm in enumerate(segment_frames):
+                    frm_bgr = cv2.cvtColor(frm, cv2.COLOR_RGB2BGR)
+
+                    if segment_detection_status[i]:
+                        #frm_bgr = self.person_detector.draw_bounding_box(frm_bgr, segment_bboxes[i]) # Box
+                        frm_bgr = self.draw_landmarks(frm_bgr, segment_landmarks[i]) # Landmarks
+                    
+                    # Add text annotations
+                    detection_status = "Person Detected" if segment_detection_status[i] else "No Person Detected"
+                    cv2.putText(frm_bgr, f"Status: {detection_status}", (30, 30),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, 
+                                (0, 255, 0) if segment_detection_status[i] else (0, 0, 255), # Changes color depende sa detection
+                                1, cv2.LINE_AA)
+                    
+                    cv2.putText(frm_bgr, f"Action: {predicted_action}", (30, 50),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
+                    
+                    cv2.putText(frm_bgr, f"Feedback: {feedback[0]}", (30, 70),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
+                    
+                    cv2.putText(frm_bgr, f"Hint: {feedback[1]}", (30, 90),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
+                    
+                    cv2.putText(frm_bgr, f"Angle: {feedback[2]}", (30, 120),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
                     
                     annotated_frame = cv2.cvtColor(frm_bgr, cv2.COLOR_BGR2RGB)
                     writer.append_data(annotated_frame)
                 
+                # Reset for next segment
                 segment_frames = []
-        
-        # Check for leftover frames
-        if segment_frames:
-            start_sec = (current_frame - len(segment_frames)) / fps
-            end_sec = current_frame / fps  # Duration might be less than segment_duration_sec
-            predicted_action = pred_module.predict(input_video_path, start_sec, end_sec)
-            rep_frame = segment_frames[len(segment_frames) // 2]
-            feedback = posture_assessor.get_landmarks(rep_frame, predicted_action)
-
-            for frm in segment_frames:
-                frm_bgr = cv2.cvtColor(frm, cv2.COLOR_RGB2BGR)
-                cv2.putText(frm_bgr, f"Action: {predicted_action}", (30, 30),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2, cv2.LINE_AA)
-                cv2.putText(frm_bgr, f"Feedback: {feedback}", (30, 70),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2, cv2.LINE_AA)
-                annotated_frame = cv2.cvtColor(frm_bgr, cv2.COLOR_BGR2RGB)
-                writer.append_data(annotated_frame)
+                segment_detection_status = []
+                segment_bboxes = []
+                segment_landmarks = []
 
         writer.close()
         reader.close()
-
-        #print(pred_arr)
+        
+        self.person_detector.close()
         self.file_name = pred_arr
     
     def renameFile(self, arr):
+        # If no predictions were made (no person detected in any segment)
+        if not arr:
+            return "no_person_detected"
         return max(set(arr), key=arr.count)
 
     def run(self):
-
-        latest_video_file = self.input_dir # Uncomment for testing only, direct file mismo
-        #latest_video_file = self.get_latest_video()
+        latest_video_file = self.input_dir  # For direct file input
+        #latest_video_file = self.get_latest_video()  # Uncomment for directory search
         #print(f"Latest video found: {latest_video_file}")
 
         video_filename = os.path.basename(latest_video_file)
@@ -108,14 +168,11 @@ class SmartFit:
         
         self.process_video(latest_video_file, temp_output_video_path)
         most_predicted = self.renameFile(self.file_name)
-        new_output_video_path = f"{most_predicted}_{random.randint(0,9999)}.mp4"
+        new_output_video_path = f"{most_predicted}_{random.randint(10000,99999)}.mp4"
 
         os.rename(temp_output_video_path, new_output_video_path)
-        #print(f"Processed video saved to: {new_output_video_path}")
+        print(f"Processed video saved to: {new_output_video_path}")
         
-        # For a much more cleaner removal, para walang error like "directory not found" gaun
+        # For a much more cleaner removal, para walang error like "directory not found" ganun
         if os.path.exists(temp_output_video_path):
-            os.remove(temp_output_video_path) # Remove temp after checking
-
-        return new_output_video_path
-
+            os.remove(temp_output_video_path)  # Remove temp after checking
