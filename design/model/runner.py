@@ -6,7 +6,7 @@ import random
 import mediapipe as mp
 from modelLoader import PredictionModule
 from assessment import PostureAssessment
-from detectPerson import PersonDetectionModule  # Import the new module
+from detectPerson import PersonDetectionModule  # Import the updated module
 
 random.seed()
 
@@ -60,8 +60,9 @@ class SmartFit:
         segment_landmarks = []  # Store landmarks for each frame in segment
         segment_detection_status = []  # Store detection status for each frame
         segment_bboxes = []  # Store bounding boxes for each frame
+        segment_ready_status = []  # Store ready for prediction status for each frame
         
-        segment_duration_sec = 2.0  # Duration for each clip
+        segment_duration_sec = 4.0  # Duration for each clip
         segment_frame_count = int(segment_duration_sec * fps)
         current_frame = 0
         skipped_segments = 0
@@ -74,11 +75,15 @@ class SmartFit:
             # Detect person in the frame
             person_detected, bbox, pose_landmarks = self.person_detector.detect_person(frame_bgr)
             
-            # Store original frame, detection status, bbox, and landmarks
+            # Check if ready for prediction (feet are stable)
+            ready_for_prediction = person_detected and self.person_detector.is_ready_for_prediction()
+            
+            # Store original frame, detection status, bbox, landmarks, and ready status
             segment_frames.append(frame)
             segment_detection_status.append(person_detected)
             segment_bboxes.append(bbox)
             segment_landmarks.append(pose_landmarks)
+            segment_ready_status.append(ready_for_prediction)
             
             current_frame += 1
 
@@ -87,7 +92,12 @@ class SmartFit:
                 person_detected_count = sum(segment_detection_status)
                 person_detected_majority = person_detected_count > (segment_frame_count / 2)
                 
-                if person_detected_majority:
+                # Check if ready for prediction in majority of frames in this segment
+                ready_for_prediction_count = sum(segment_ready_status)
+                ready_for_prediction_majority = ready_for_prediction_count > (segment_frame_count / 2)
+                
+                # Only predict if both person detected and ready for prediction
+                if person_detected_majority and ready_for_prediction_majority:
                     start_sec = (current_frame - len(segment_frames)) / fps
                     end_sec = start_sec + segment_duration_sec
 
@@ -104,6 +114,10 @@ class SmartFit:
                         feedback = posture_assessor.get_landmarks(rep_frame, predicted_action)
                     else:
                         feedback = ["No person detected", "N/A", "N/A"]
+                elif person_detected_majority and not ready_for_prediction_majority:
+                    predicted_action = "Preparing"
+                    feedback = ["Please stabilize your position", "Keep feet still", "N/A"]
+                    skipped_segments += 1
                 else:
                     predicted_action = "No Action"
                     feedback = ["No person detected", "N/A", "N/A"]
@@ -121,8 +135,12 @@ class SmartFit:
                     detection_status = "Person Detected" if segment_detection_status[i] else "No Person Detected"
                     cv2.putText(frm_bgr, f"Status: {detection_status}", (30, 30),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, 
-                                (0, 255, 0) if segment_detection_status[i] else (0, 0, 255), # Changes color depende sa detection
+                                (0, 255, 0) if segment_detection_status[i] else (0, 0, 255),
                                 1, cv2.LINE_AA)
+                    
+                    # Add ready status indicator
+                    if segment_detection_status[i]:
+                        frm_bgr = self.person_detector.draw_foot_stability_status(frm_bgr)
                     
                     cv2.putText(frm_bgr, f"Action: {predicted_action}", (30, 50),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
@@ -144,6 +162,7 @@ class SmartFit:
                 segment_detection_status = []
                 segment_bboxes = []
                 segment_landmarks = []
+                segment_ready_status = []
 
         writer.close()
         reader.close()
