@@ -18,7 +18,7 @@ from torchvision.transforms import (
 # Model Configurations
 clip_duration = 5
 sub_clip_duration = 30
-batch_size = 6
+batch_size = 5
 crop_size = 224
 categories = sorted(["BarbellCurl", "Deadlift", "LateralRaises", "OverheadPress", "Squat"])
 
@@ -28,13 +28,13 @@ def make_kinetics_x3d():
         input_crop_size=crop_size,
         model_num_class=len(categories),
         dropout_rate=0.5,
-        width_factor=2.4,
+        width_factor=2.3, # Return to 2.4 for old model
         depth_factor=2.2,
         norm=torch.nn.BatchNorm3d,
         activation=torch.nn.ReLU
     )
 
-
+# Pang load lang toh ng model
 class VideoClassificationLightningModule(pytorch_lightning.LightningModule):
     def __init__(self):
         super().__init__()
@@ -98,7 +98,7 @@ class VideoClassificationLightningModule(pytorch_lightning.LightningModule):
 
 class PredictionModule:
     def __init__(self):
-        self.model_path = "/home/joker/Documents/devProjects/AppDev/Sample API/model/model.ckpt"
+        self.model_path = "/home/joker/Documents/devProjects/AppDev/Sample API/model/model-v1.ckpt"
         self.device = 'cpu'
         self.video_transforms = Compose(
             [
@@ -109,7 +109,7 @@ class PredictionModule:
                     UniformTemporalSubsample(sub_clip_duration),
                     Lambda(lambda x: x / 255.0),
                     Normalize((0.45, 0.45, 0.45), (0.225, 0.225, 0.225)),
-                    ShortSideScale(248),
+                    ShortSideScale(256), # Revert to 248 for old model
                     CenterCrop(crop_size)
                   ]
                 ),
