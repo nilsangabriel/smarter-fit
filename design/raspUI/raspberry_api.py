@@ -1,3 +1,4 @@
+#raspberry_api.py
 from flask import Flask, jsonify, request
 import subprocess
 import psutil
@@ -5,6 +6,8 @@ import time
 import threading
 import os
 import json
+import requests
+import glob
 
 app = Flask(__name__)
 
@@ -20,6 +23,7 @@ restart_process = None
 timer_start_time = None
 is_timer_running = False
 restart_opened = False
+restart_lock = threading.Lock()
 
 def start_main_app():
     """Function to automatically run mainApp.py when the API starts."""
@@ -39,14 +43,43 @@ def start_main_app():
     except Exception as e:
         print(f"❌ Error running mainApp.py: {e}")
 
-def verify_user(name):
+def verify_user(name, uid):
     """Start the recording process."""
     global verify_process
     try:
-        # prints the of the recording user
-        print(f"Recording started for {name}.")
+        # Ensure uid is never None or empty
+        if not uid:
+            print("⚠️ WARNING: Empty UID received in verify_user!")
+            uid = "unknown_user"  # Set a default but distinctive value
+            
+        # Store user info in status file for later retrieval
+        status_data = {
+            "status": "verified",
+            "name": name,
+            "uid": uid,  # Store the UID in the status file
+            "timestamp": time.time(),
+            "restart_opened": False
+        }
+        
+        # Create command file as well with the UID for redundancy
+        command_data = {
+            "command": "verify",
+            "name": name,
+            "uid": uid,
+            "timestamp": time.time()
+        }
+        
+        try:
+            with open(STATUS_FILE, 'w') as f:
+                json.dump(status_data, f)
+            with open(COMMAND_FILE, 'w') as f:
+                json.dump(command_data, f)
+            print(f"✅ Stored user info for {name} with uid {uid}.")
+        except IOError as e:
+            print(f"❌ Error writing user info: {e}")
+            
     except Exception as e:
-        print(f"❌ {e} not found")
+        print(f"❌ Error in verify_user: {e}")
 
 def get_time():
     """Get the current time of the timer."""
@@ -55,12 +88,71 @@ def get_time():
         return elapsed_time
     return 0
 
-def start_timer(name):
-    """Start the timer and initiate the recording."""
-    global timer_start_time, is_timer_running, recording_process, restart_opened
+def start_timer(name, uid=None):
+    """Start the timer and initiate the recording. Now with proper UID handling."""
+    global timer_start_time, is_timer_running, recording_process, restart_opened, main_app_process
     
-    # Reset restart flag
-    restart_opened = False
+    # Terminate mainApp.py if it's running
+    if main_app_process and main_app_process.poll() is None:
+        print("Terminating mainApp.py...")
+        main_app_process.terminate()  # Terminate mainApp.py
+        try:
+            main_app_process.wait(timeout=5)  # Wait with timeout
+        except subprocess.TimeoutExpired:
+            main_app_process.kill()  # Force kill if timeout
+            main_app_process.wait()
+        main_app_process = None
+        print("mainApp.py terminated.")
+    
+    # Reset restart flag with lock
+    with restart_lock:
+        restart_opened = False
+    
+    # Rest of your existing start_timer code remains unchanged
+    # ...
+    
+    # Validate and preserve the UID - critical fix
+    if not uid or uid == "unknown":
+        print("⚠️ WARNING: Missing/unknown UID in start_timer, checking for previous value")
+        # Try to get UID from existing status file first
+        previous_uid = None
+        if os.path.exists(STATUS_FILE):
+            try:
+                with open(STATUS_FILE, 'r') as f:
+                    previous_status = json.load(f)
+                    if "uid" in previous_status and previous_status["uid"] != "unknown":
+                        previous_uid = previous_status["uid"]
+                        print(f"Retrieved previous UID from status: {previous_uid}")
+            except Exception as e:
+                print(f"❌ Error reading previous status: {e}")
+                
+        # If not found in status, check command file
+        if not previous_uid and os.path.exists(COMMAND_FILE):
+            try:
+                with open(COMMAND_FILE, 'r') as f:
+                    command_data = json.load(f)
+                    if "uid" in command_data and command_data["uid"] != "unknown":
+                        previous_uid = command_data["uid"]
+                        print(f"Retrieved previous UID from command: {previous_uid}")
+            except Exception as e:
+                print(f"❌ Error reading command file: {e}")
+                
+        # Use the retrieved UID if found
+        if previous_uid:
+            uid = previous_uid
+        else:
+            print("⚠️ No previous UID found, this will cause issues with video upload!")
+    
+    # Backup existing files before removal
+    if os.path.exists(STATUS_FILE):
+        try:
+            with open(STATUS_FILE, 'r') as f:
+                old_status = json.load(f)
+            with open("status_backup.json", 'w') as f:
+                json.dump(old_status, f)
+            print("✅ Backed up previous status")
+        except Exception as e:
+            print(f"❌ Error backing up status: {e}")
     
     # Clean up any existing status/command files
     if os.path.exists(STATUS_FILE):
@@ -69,9 +161,38 @@ def start_timer(name):
         os.remove(COMMAND_FILE)
         
     try:
-        # Start record.py and pass name
-        recording_process = subprocess.Popen(["python", "record.py", name])
-        print(f"✅ Started recording for {name}")
+        # Create command file with UID before starting record.py
+        command_data = {
+            "command": "start",
+            "name": name,
+            "uid": uid,
+            "timestamp": time.time()
+        }
+        with open(COMMAND_FILE, 'w') as f:
+            json.dump(command_data, f)
+        print(f"✅ Created command file with UID: {uid}")
+        
+        # Start record.py and pass name and uid
+        recording_process = subprocess.Popen(["python", "record.py", name, uid if uid else "unknown"])
+        print(f"✅ Started recording for {name} with UID: {uid}")
+        
+        # Save the status with the correct UID
+        status_data = {
+            "status": "started",
+            "name": name,
+            "uid": uid,  # Store the verified UID
+            "message": "Recording started",
+            "timestamp": time.time(),
+            "restart_opened": False
+        }
+        
+        try:
+            with open(STATUS_FILE, 'w') as f:
+                json.dump(status_data, f)
+            print(f"✅ Created status file with UID: {uid}")
+        except IOError as e:
+            print(f"Error writing status: {e}")
+            
     except Exception as e:
         print(f"❌ Error starting record.py: {e}") 
 
@@ -108,21 +229,39 @@ def check_status():
         print(f"❌ Error reading status file: {e}")
         return None
 
+def is_process_running(process_name):
+    """Check if a process with the given name is running."""
+    for proc in psutil.process_iter(attrs=['pid', 'name', 'cmdline']):
+        try:
+            if proc.info['cmdline'] and process_name in ' '.join(proc.info['cmdline']):
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            pass
+    return False
+
 def open_restart():
     """Safely open restart.py and notify record.py"""
     global restart_process, restart_opened
     
-    if restart_opened:
-        print("⚠️ Restart.py already opened")
-        return
-    
-    print("Opening Restart.py...")
-    restart_process = subprocess.Popen(["python", "restart.py"])
-    restart_opened = True
-    
-    # Notify record.py that restart has been opened
-    send_command("restart_opened")
-    print("✅ Opened restart.py and notified record.py")
+    # Use a lock to prevent race conditions
+    with restart_lock:
+        # Check if restart.py is already running using ps command
+        if is_process_running('restart.py'):
+            print("⚠️ Restart.py is already running")
+            restart_opened = True
+            return
+        
+        if restart_opened:
+            print("⚠️ Restart.py already opened according to flag")
+            return
+        
+        print("Opening Restart.py...")
+        restart_process = subprocess.Popen(["python", "restart.py"])
+        restart_opened = True
+        
+        # Notify record.py that restart has been opened
+        send_command("restart_opened")
+        print("✅ Opened restart.py and notified record.py")
 
 def stop_timer():
     """Stop the timer by sending command to record.py."""
@@ -138,6 +277,9 @@ def stop_timer():
                 
             # Wait briefly for the process to save and exit
             max_wait = 10  # Maximum seconds to wait
+            video_saved = False
+            video_filename = None
+            
             for _ in range(max_wait):
                 # Check if process has exited
                 if recording_process and recording_process.poll() is not None:
@@ -145,7 +287,14 @@ def stop_timer():
                 
                 # Check status file
                 status_data = check_status()
-                if status_data and status_data.get("status") in ["saved", "closed"]:
+                if status_data and status_data.get("status") == "saved":
+                    video_saved = True
+                    # Try to extract the filename
+                    message = status_data.get("message", "")
+                    if "Video saved as" in message:
+                        video_filename = message.split("Video saved as ")[1].strip()
+                    break
+                elif status_data and status_data.get("status") == "closed":
                     break
                     
                 time.sleep(1)
@@ -159,6 +308,30 @@ def stop_timer():
                 except subprocess.TimeoutExpired:
                     recording_process.kill()
                     recording_process.wait()
+            
+            # THIS IS THE ONLY PLACE VIDEO UPLOADS SHOULD HAPPEN
+            print("Attempting to find and upload the saved video...")
+            
+            # Try to get the filename from status first
+            if not video_filename:
+                # Try to find the most recent .avi file
+                video_files = glob.glob("*.avi")
+                if video_files:
+                    # Sort by creation time, newest first
+                    video_filename = sorted(video_files, key=os.path.getctime, reverse=True)[0]
+                    print(f"Found most recent video file: {video_filename}")
+            
+            # If we have a filename, try to upload it
+            if video_filename:
+                print(f"Video found, attempting to upload: {video_filename}")
+                upload_result = upload_video(video_filename)
+                if upload_result.get("status") == "success":
+                    print("Video uploaded successfully!")
+                else:
+                    print(f"Failed to upload video: {upload_result.get('message')}")
+            else:
+                print("No video file found to upload.")
+                    
         except Exception as e:
             print(f"❌ Error stopping recording: {e}")
             # Fallback to forceful termination
@@ -186,21 +359,43 @@ def reset_timer():
     """reset the timer"""
     global restart_process, restart_opened
 
-    # First stop any existing recording
+    # First, try to get the current UID before stopping
+    current_uid = None
+    status_data = check_status()
+    if status_data and "uid" in status_data:
+        current_uid = status_data.get("uid")
+        print(f"Preserved UID before reset: {current_uid}")
+
+    # Stop any existing recording
     stop_timer()
     
     # Then handle restart.py if it's running
-    if restart_process and restart_process.poll() is None:
-        print("Terminating restart.py...")
-        restart_process.terminate()
-        restart_process.wait()  # Wait for the process to terminate
-        restart_process = None
-        restart_opened = False
-        print("Restart.py terminated.")
-    else:
-        print("No restart process running.")
+    with restart_lock:  # Add lock when modifying shared flag
+        if restart_process and restart_process.poll() is None:
+            print("Terminating restart.py...")
+            restart_process.terminate()
+            restart_process.wait()  # Wait for the process to terminate
+            restart_process = None
+            restart_opened = False
+            print("Restart.py terminated.")
+        else:
+            print("No restart process running.")
+            # Make sure the flag is reset even if process is not found
+            restart_opened = False
+        
+    # Create a temporary status file with the preserved UID
+    if current_uid:
+        try:
+            temp_status = {
+                "status": "reset",
+                "uid": current_uid,
+                "timestamp": time.time()
+            }
+            with open(STATUS_FILE, 'w') as f:
+                json.dump(temp_status, f)
+        except Exception as e:
+            print(f"❌ Error preserving UID: {e}")
 
-# Background thread to monitor status file
 def status_monitor():
     last_status = None
     
@@ -215,32 +410,200 @@ def status_monitor():
                 
                 print(f"Status update from record.py: {status} for {name}")
                 
+                # COMMENTED OUT: No longer upload when status is "saved"
+                # if status == "saved":
+                #     video_filename = None
+                #     message = status_data.get("message", "")
+                #     if "Video saved as" in message:
+                #         video_filename = message.split("Video saved as ")[1].strip()
+                #         print(f"Detected saved video: {video_filename}, attempting to upload...")
+                #         upload_result = upload_video(video_filename)
+                #         if upload_result.get("status") == "success":
+                #             print("Video uploaded successfully!")
+                #         else:
+                #             print(f"Failed to upload video: {upload_result.get('message')}")
+                
+                # COMMENTED OUT: No longer upload when status is "completed"
+                # if status == "completed" and (last_status is None or last_status.get("status") != "completed"):
+                #     print("Timer completed naturally, checking for recent videos to upload...")
+                #     # Look for recently created video files
+                #     video_files = glob.glob("*.avi")
+                #     if video_files:
+                #         # Sort by creation time, newest first
+                #         recent_video = sorted(video_files, key=os.path.getctime, reverse=True)[0]
+                #         print(f"Found recent video file: {recent_video}, attempting to upload...")
+                #         upload_result = upload_video(recent_video)
+                #         if upload_result.get("status") == "success":
+                #             print("Video uploaded successfully!")
+                #         else:
+                #             print(f"Failed to upload video: {upload_result.get('message')}")
+                
                 if status == "completed" or status == "closed" or status == "saved":
-                    global is_timer_running, timer_start_time, restart_opened
+                    global is_timer_running, timer_start_time
                     
                     # Only reset timer state if it's still running
                     if is_timer_running:
                         is_timer_running = False
                         timer_start_time = None
                     
-                    # Open restart.py if we detect the recording has finished
-                    # AND restart.py hasn't been opened yet
-                    if (not restart_opened and not restart_already_opened and 
-                        (recording_process is None or recording_process.poll() is not None)):
+                    # Use the lock when checking/changing restart_opened flag
+                    with restart_lock:
+                        should_open_restart = (not restart_opened and 
+                                            not restart_already_opened and 
+                                            not is_process_running('restart.py') and
+                                            (recording_process is None or recording_process.poll() is not None))
+                    
+                    if should_open_restart:
                         open_restart()
                 
                 last_status = status_data
         
         time.sleep(1)  # Check every second
 
+# Update upload_video function to ensure UID is never unknown
+def upload_video(video_filename=None):
+    """
+    Uploads the most recently recorded video to the main server.
+    If video_filename is provided, that specific file is uploaded.
+    Otherwise, the function looks for the most recent video based on status file info.
+    
+    Returns:
+        dict: Response from the server or error information
+    """
+    SERVER_URL = "http://localhost:8080/uploadVideo"
+    
+    try:
+        # If no specific filename provided, try to get it from the status file
+        if video_filename is None:
+            status_data = check_status()
+            if status_data and "message" in status_data:
+                message = status_data.get("message", "")
+                if "Video saved as" in message:
+                    video_filename = message.split("Video saved as ")[1].strip()
+                    print(f"Found video filename from status: {video_filename}")
+        
+        # If still no filename, find the most recent .avi file
+        if video_filename is None or not os.path.exists(video_filename):
+            video_files = glob.glob("*.avi")
+            if video_files:
+                video_filename = sorted(video_files, key=os.path.getctime, reverse=True)[0]
+                print(f"Using most recent video file: {video_filename}")
+            else:
+                return {"status": "error", "message": "No video files found"}
+        
+        if not os.path.exists(video_filename):
+            return {"status": "error", "message": f"Video file not found: {video_filename}"}
+        
+        # NEW APPROACH: Try multiple sources to get the UID with better priority
+        # 1. First check if we can extract UID from filename (if filename format includes UID)
+        user_uid = None
+        
+        # 2. Check backup status file first (this is our new addition)
+        if os.path.exists("status_backup.json"):
+            try:
+                with open("status_backup.json", 'r') as f:
+                    backup_data = json.load(f)
+                    if "uid" in backup_data and backup_data["uid"] != "unknown":
+                        user_uid = backup_data["uid"]
+                        print(f"Retrieved UID from status backup: {user_uid}")
+            except Exception as e:
+                print(f"Failed to read backup status: {e}")
+        
+        # 3. Then check current status file
+        if not user_uid or user_uid == "unknown":
+            status_data = check_status()
+            if status_data and "uid" in status_data and status_data["uid"] != "unknown":
+                user_uid = status_data["uid"]
+                print(f"Retrieved UID from status file: {user_uid}")
+        
+        # 4. Try command file as fallback
+        if not user_uid or user_uid == "unknown":
+            try:
+                if os.path.exists(COMMAND_FILE):
+                    with open(COMMAND_FILE, 'r') as f:
+                        cmd_data = json.load(f)
+                        if "uid" in cmd_data and cmd_data["uid"] != "unknown":
+                            user_uid = cmd_data["uid"]
+                            print(f"Retrieved UID from command file: {user_uid}")
+            except Exception as e:
+                print(f"Failed to get UID from command file: {e}")
+        
+        # 5. Check if we have an extra backup file we might have created earlier
+        if (not user_uid or user_uid == "unknown") and os.path.exists("uid_backup.txt"):
+            try:
+                with open("uid_backup.txt", 'r') as f:
+                    saved_uid = f.read().strip()
+                    if saved_uid and saved_uid != "unknown":
+                        user_uid = saved_uid
+                        print(f"Retrieved UID from dedicated backup file: {user_uid}")
+            except Exception as e:
+                print(f"Failed to read UID backup file: {e}")
+        
+        # Last resort - see if the filename itself contains UID information
+        if (not user_uid or user_uid == "unknown") and "_" in video_filename:
+            parts = video_filename.split("_")
+            if len(parts) > 1 and not parts[0].isdigit():
+                # Filename likely has format username_timestamp.avi
+                # Try to extract username and match with a UID
+                print(f"Attempting to find UID from filename: {video_filename}")
+                # You would need additional logic here to map username to UID
+        
+        # If still no UID, use a placeholder but log a warning
+        if not user_uid or user_uid == "unknown":
+            print("⚠️ ERROR: Failed to get valid UID from any source!")
+            return {"status": "error", "message": "Cannot upload video without valid UID"}
+        
+        # Get the absolute path to the video file
+        video_path = os.path.abspath(video_filename)
+        print(f"Uploading video: {video_path} for user: {user_uid}")
+        
+        # Send the video path and UID to the main server
+        payload = {
+            "videoPath": video_path,
+            "uid": user_uid
+        }
+        
+        # Make the API call to your main server
+        response = requests.post(
+            SERVER_URL, 
+            json=payload,
+            headers={"Content-Type": "application/json"}
+        )
+        
+        # Check if the upload was successful
+        if response.status_code == 200:
+            result = response.json()
+            print(f"✅ Video successfully processed: {result.get('videoUrl', 'No URL returned')}")
+            return {"status": "success", "message": "Video uploaded successfully", "response": result}
+        else:
+            print(f"❌ Failed to upload video: {response.status_code} - {response.text}")
+            return {"status": "error", "message": f"Server returned status code {response.status_code}", "response": response.text}
+    
+    except Exception as e:
+        print(f"❌ Error uploading video: {e}")
+        return {"status": "error", "message": str(e)}
+
+# 4. Update endpoints to properly handle UID
 @app.route('/verify', methods=['POST'])
 def user_endpoint():
     """Start recording and switch to recording mode."""
     data = request.json
-    name = data.get("name", "Unknown User")  # Default if no name is provided
+    name = data.get("name", "Unknown User")
+    uid = data.get("uid")  # Get the UID from the request
+    
+    if not uid:
+        print("⚠️ WARNING: No UID provided in verify request!")
+    else:
+        # Create a dedicated backup of the UID
+        try:
+            with open("uid_backup.txt", 'w') as f:
+                f.write(uid)
+            print(f"✅ Created UID backup file with: {uid}")
+        except Exception as e:
+            print(f"❌ Error creating UID backup: {e}")
 
     # Start recording and switch from mainApp.py
-    verify_user(name)
+    verify_user(name, uid)
 
     global main_app_process
     if main_app_process:
@@ -248,7 +611,7 @@ def user_endpoint():
         main_app_process.terminate()  # Terminate mainApp.py
         main_app_process.wait()  # Wait for the process to terminate
 
-    return jsonify({"status": "received", "name": name})
+    return jsonify({"status": "received", "name": name, "uid": uid})
 
 @app.route('/syncTimer', methods=['GET'])
 def sync_timer_endpoint():
@@ -259,48 +622,85 @@ def sync_timer_endpoint():
 def start_timer_endpoint():
     """Start the timer and initiate the recording."""
     data = request.json
-    name = data.get("name", "Unknown User")  # Default if no name is provided
-
-    # Start the timer and record.py with the provided name
-    start_timer(name)
+    name = data.get("name", "Unknown User")
+    uid = data.get("uid")  # Get the UID from the request
+    
+    if not uid:
+        print("⚠️ WARNING: No UID provided in startTimer request")
+        # Try to read from our backup file
+        if os.path.exists("uid_backup.txt"):
+            try:
+                with open("uid_backup.txt", 'r') as f:
+                    uid = f.read().strip()
+                print(f"Retrieved UID from backup file: {uid}")
+            except Exception as e:
+                print(f"❌ Error reading UID backup: {e}")
+    
+    # Start the timer and record.py with the provided name and UID
+    # This will now also terminate mainApp.py
+    start_timer(name, uid)
 
     return jsonify({"status": "Recording started successfully"}), 200
 
 @app.route('/stopTimer', methods=['POST'])
 def stop_timer_endpoint():
-    """Stop recording and opens restart.py."""
+    """Stop recording, try to upload video, and open restart.py."""
     global restart_opened
     
-    # Stop the recording
+    # Stop the recording (this now includes upload logic)
     stop_timer()
 
     # Open Restart.py if it hasn't been opened yet
     if not restart_opened:
         open_restart()
 
-    return jsonify({"status": "Recording stopped and saved successfully, Opened Restart"}), 200
+    return jsonify({"status": "Recording stopped, saved, and upload attempted. Opened Restart"}), 200
 
 @app.route('/resetTimer', methods=['POST'])
 def reset_timer_endpoint():
     """Reopens the record.py or Disconnect"""
     global recording_process, main_app_process, restart_opened
+    
+    # Get data from the current request
+    data = request.json
+    name = data.get("name", "Unknown User")
+    uid = data.get("uid")  # Get UID from request
+    
+    if not uid:
+        print("⚠️ WARNING: No UID provided in resetTimer request")
+        # Try to read from our backup file first
+        if os.path.exists("uid_backup.txt"):
+            try:
+                with open("uid_backup.txt", 'r') as f:
+                    uid = f.read().strip()
+                print(f"Retrieved UID from backup file: {uid}")
+            except Exception as e:
+                print(f"❌ Error reading UID backup: {e}")
+        
+        # If still not found, try status file
+        if not uid and os.path.exists(STATUS_FILE):
+            try:
+                with open(STATUS_FILE, 'r') as f:
+                    status_data = json.load(f)
+                    if "uid" in status_data:
+                        uid = status_data["uid"]
+                        print(f"Retrieved UID from status file: {uid}")
+            except Exception as e:
+                print(f"❌ Error reading status for UID: {e}")
+    
     reset_timer()
 
-    #Open Record.py
+    # Open Record.py
     if recording_process is None:
         print("Reopening record.py")
-        # Get data from the current request
-        data = request.json
-        name = data.get("name", "Unknown User")
-        
         # Reset restart flag
         restart_opened = False
         
-        # Call start_timer directly instead of the endpoint
-        start_timer(name)
+        # Call start_timer with both name and uid
+        start_timer(name, uid)
         return jsonify({"status": "Recording started successfully"}), 200
   
-    #Returns to MainApp
+    # Returns to MainApp
     else:
         return logout_endpoint()
 
@@ -329,6 +729,20 @@ def logout_endpoint():
     except Exception as e:
         print(f"❌ Error during logout: {e}")  # Print error
         return jsonify({"error": str(e)}), 500  # Send error response
+    
+@app.route('/uploadVideo', methods=['POST'])
+def upload_video_endpoint():
+    """API endpoint to upload the latest recorded video to the main server"""
+    data = request.json
+    video_filename = data.get("filename", None)  # Optional: specify a particular filename
+    
+    # Call the upload function
+    result = upload_video(video_filename)
+    
+    if result.get("status") == "success":
+        return jsonify(result), 200
+    else:
+        return jsonify(result), 500
 
 if __name__ == '__main__':
     # Clean up any existing status files
