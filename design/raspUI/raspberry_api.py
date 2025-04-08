@@ -1,4 +1,8 @@
 #raspberry_api.py
+import cloudinary
+import cloudinary.uploader
+import cloudinary.api
+import uuid
 from flask import Flask, jsonify, request
 import subprocess
 import psutil
@@ -8,7 +12,15 @@ import os
 import json
 import requests
 import glob
+from dotenv import load_dotenv
 
+load_dotenv()
+
+cloudinary.config(
+    cloud_name=os.getenv('CLOUDINARY_CLOUD_NAME'),
+    api_key=os.getenv('CLOUDINARY_API_KEY'),
+    api_secret=os.getenv('CLOUDINARY_API_SECRET')
+)
 app = Flask(__name__)
 
 # Constants for file-based communication
@@ -92,15 +104,19 @@ def start_timer(name, uid=None):
     """Start the timer and initiate the recording. Now with proper UID handling."""
     global timer_start_time, is_timer_running, recording_process, restart_opened, main_app_process
     
-    # Terminate mainApp.py if it's running
+    # Make sure we properly terminate mainApp.py if it's running
     if main_app_process and main_app_process.poll() is None:
         print("Terminating mainApp.py...")
-        main_app_process.terminate()  # Terminate mainApp.py
         try:
+            main_app_process.terminate()  # Terminate mainApp.py
             main_app_process.wait(timeout=5)  # Wait with timeout
-        except subprocess.TimeoutExpired:
-            main_app_process.kill()  # Force kill if timeout
-            main_app_process.wait()
+        except (subprocess.TimeoutExpired, Exception) as e:
+            print(f"Error terminating mainApp.py: {e}")
+            try:
+                main_app_process.kill()  # Force kill if timeout
+                main_app_process.wait()
+            except Exception as e:
+                print(f"Error force killing mainApp.py: {e}")
         main_app_process = None
         print("mainApp.py terminated.")
     
@@ -231,13 +247,17 @@ def check_status():
 
 def is_process_running(process_name):
     """Check if a process with the given name is running."""
-    for proc in psutil.process_iter(attrs=['pid', 'name', 'cmdline']):
-        try:
-            if proc.info['cmdline'] and process_name in ' '.join(proc.info['cmdline']):
-                return True
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            pass
-    return False
+    try:
+        for proc in psutil.process_iter(attrs=['pid', 'name', 'cmdline']):
+            try:
+                if proc.info['cmdline'] and any(process_name in cmd for cmd in proc.info['cmdline']):
+                    return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                pass
+        return False
+    except Exception as e:
+        print(f"Error checking process: {e}")
+        return False  # Safer to return False on error
 
 def open_restart():
     """Safely open restart.py and notify record.py"""
@@ -245,23 +265,28 @@ def open_restart():
     
     # Use a lock to prevent race conditions
     with restart_lock:
-        # Check if restart.py is already running using ps command
-        if is_process_running('restart.py'):
-            print("⚠️ Restart.py is already running")
-            restart_opened = True
-            return
-        
+        # First check if restart is already opened according to our flag
         if restart_opened:
             print("⚠️ Restart.py already opened according to flag")
             return
+            
+        # Then check if restart.py is already running using our process checker
+        if is_process_running('restart.py'):
+            print("⚠️ Restart.py is already running according to process check")
+            restart_opened = True  # Update our flag to match reality
+            return
         
-        print("Opening Restart.py...")
-        restart_process = subprocess.Popen(["python", "restart.py"])
-        restart_opened = True
-        
-        # Notify record.py that restart has been opened
-        send_command("restart_opened")
-        print("✅ Opened restart.py and notified record.py")
+        # Only if both checks pass, open restart.py
+        try:
+            print("Opening Restart.py...")
+            restart_process = subprocess.Popen(["python", "restart.py"])
+            restart_opened = True
+            
+            # Notify record.py that restart has been opened
+            send_command("restart_opened")
+            print("✅ Opened restart.py and notified record.py")
+        except Exception as e:
+            print(f"❌ Error opening restart.py: {e}")
 
 def stop_timer():
     """Stop the timer by sending command to record.py."""
@@ -373,15 +398,33 @@ def reset_timer():
     with restart_lock:  # Add lock when modifying shared flag
         if restart_process and restart_process.poll() is None:
             print("Terminating restart.py...")
-            restart_process.terminate()
-            restart_process.wait()  # Wait for the process to terminate
+            try:
+                restart_process.terminate()
+                restart_process.wait(timeout=5)  # Add timeout
+            except (subprocess.TimeoutExpired, Exception) as e:
+                print(f"Error terminating restart.py: {e}")
+                try:
+                    restart_process.kill()  # Force kill if timeout
+                    restart_process.wait()
+                except Exception as e2:
+                    print(f"Error force killing restart.py: {e2}")
             restart_process = None
             restart_opened = False
             print("Restart.py terminated.")
         else:
             print("No restart process running.")
-            # Make sure the flag is reset even if process is not found
-            restart_opened = False
+            
+        # Also check for and kill any other restart.py instances
+        for proc in psutil.process_iter(attrs=['pid', 'name', 'cmdline']):
+            try:
+                if proc.info['cmdline'] and any('restart.py' in cmd for cmd in proc.info['cmdline']):
+                    print(f"Found additional restart.py process (PID: {proc.info['pid']}). Terminating...")
+                    psutil.Process(proc.info['pid']).terminate()
+            except Exception as e:
+                print(f"Error terminating extra restart.py process: {e}")
+                
+        # Make sure the flag is reset even if process is not found
+        restart_opened = False
         
     # Create a temporary status file with the preserved UID
     if current_uid:
@@ -401,79 +444,55 @@ def status_monitor():
     
     while True:
         if os.path.exists(STATUS_FILE):
-            status_data = check_status()
-            
-            if status_data and status_data != last_status:
-                status = status_data.get("status")
-                name = status_data.get("name", "Unknown")
-                restart_already_opened = status_data.get("restart_opened", False)
+            try:
+                status_data = check_status()
                 
-                print(f"Status update from record.py: {status} for {name}")
-                
-                # COMMENTED OUT: No longer upload when status is "saved"
-                # if status == "saved":
-                #     video_filename = None
-                #     message = status_data.get("message", "")
-                #     if "Video saved as" in message:
-                #         video_filename = message.split("Video saved as ")[1].strip()
-                #         print(f"Detected saved video: {video_filename}, attempting to upload...")
-                #         upload_result = upload_video(video_filename)
-                #         if upload_result.get("status") == "success":
-                #             print("Video uploaded successfully!")
-                #         else:
-                #             print(f"Failed to upload video: {upload_result.get('message')}")
-                
-                # COMMENTED OUT: No longer upload when status is "completed"
-                # if status == "completed" and (last_status is None or last_status.get("status") != "completed"):
-                #     print("Timer completed naturally, checking for recent videos to upload...")
-                #     # Look for recently created video files
-                #     video_files = glob.glob("*.avi")
-                #     if video_files:
-                #         # Sort by creation time, newest first
-                #         recent_video = sorted(video_files, key=os.path.getctime, reverse=True)[0]
-                #         print(f"Found recent video file: {recent_video}, attempting to upload...")
-                #         upload_result = upload_video(recent_video)
-                #         if upload_result.get("status") == "success":
-                #             print("Video uploaded successfully!")
-                #         else:
-                #             print(f"Failed to upload video: {upload_result.get('message')}")
-                
-                if status == "completed" or status == "closed" or status == "saved":
-                    global is_timer_running, timer_start_time
+                if status_data and status_data != last_status:
+                    status = status_data.get("status")
+                    name = status_data.get("name", "Unknown")
+                    restart_already_opened = status_data.get("restart_opened", False)
                     
-                    # Only reset timer state if it's still running
-                    if is_timer_running:
-                        is_timer_running = False
-                        timer_start_time = None
+                    print(f"Status update from record.py: {status} for {name}")
                     
-                    # Use the lock when checking/changing restart_opened flag
-                    with restart_lock:
-                        should_open_restart = (not restart_opened and 
-                                            not restart_already_opened and 
-                                            not is_process_running('restart.py') and
-                                            (recording_process is None or recording_process.poll() is not None))
+                    if status == "completed" or status == "closed" or status == "saved":
+                        global is_timer_running, timer_start_time
+                        
+                        # Only reset timer state if it's still running
+                        if is_timer_running:
+                            is_timer_running = False
+                            timer_start_time = None
+                        
+                        # Use the lock when checking/changing restart_opened flag
+                        with restart_lock:
+                            # Improved check to prevent multiple restart windows
+                            should_open_restart = (
+                                not restart_opened and 
+                                not restart_already_opened and 
+                                not is_process_running('restart.py') and
+                                (recording_process is None or recording_process.poll() is not None)
+                            )
+                        
+                        if should_open_restart:
+                            open_restart()
                     
-                    if should_open_restart:
-                        open_restart()
-                
-                last_status = status_data
+                    last_status = status_data
+            except Exception as e:
+                print(f"Error in status monitor: {e}")
         
         time.sleep(1)  # Check every second
 
-# Update upload_video function to ensure UID is never unknown
 def upload_video(video_filename=None):
     """
-    Uploads the most recently recorded video to the main server.
-    If video_filename is provided, that specific file is uploaded.
-    Otherwise, the function looks for the most recent video based on status file info.
+    Uploads the most recently recorded video directly to Cloudinary,
+    then notifies the main server about the uploaded video URL.
     
     Returns:
         dict: Response from the server or error information
     """
-    SERVER_URL = "http://localhost:8080/uploadVideo"
+    SERVER_URL = "https://pd20.onrender.com/uploadVideo"
     
     try:
-        # If no specific filename provided, try to get it from the status file
+        # Get the video filename (same logic as before)
         if video_filename is None:
             status_data = check_status()
             if status_data and "message" in status_data:
@@ -494,11 +513,10 @@ def upload_video(video_filename=None):
         if not os.path.exists(video_filename):
             return {"status": "error", "message": f"Video file not found: {video_filename}"}
         
-        # NEW APPROACH: Try multiple sources to get the UID with better priority
-        # 1. First check if we can extract UID from filename (if filename format includes UID)
+        # Get user_uid with the improved approach (same as before)
         user_uid = None
         
-        # 2. Check backup status file first (this is our new addition)
+        # Check backup status file first
         if os.path.exists("status_backup.json"):
             try:
                 with open("status_backup.json", 'r') as f:
@@ -509,14 +527,14 @@ def upload_video(video_filename=None):
             except Exception as e:
                 print(f"Failed to read backup status: {e}")
         
-        # 3. Then check current status file
+        # Then check current status file
         if not user_uid or user_uid == "unknown":
             status_data = check_status()
             if status_data and "uid" in status_data and status_data["uid"] != "unknown":
                 user_uid = status_data["uid"]
                 print(f"Retrieved UID from status file: {user_uid}")
         
-        # 4. Try command file as fallback
+        # Try command file as fallback
         if not user_uid or user_uid == "unknown":
             try:
                 if os.path.exists(COMMAND_FILE):
@@ -528,7 +546,7 @@ def upload_video(video_filename=None):
             except Exception as e:
                 print(f"Failed to get UID from command file: {e}")
         
-        # 5. Check if we have an extra backup file we might have created earlier
+        # Check if we have an extra backup file
         if (not user_uid or user_uid == "unknown") and os.path.exists("uid_backup.txt"):
             try:
                 with open("uid_backup.txt", 'r') as f:
@@ -539,50 +557,60 @@ def upload_video(video_filename=None):
             except Exception as e:
                 print(f"Failed to read UID backup file: {e}")
         
-        # Last resort - see if the filename itself contains UID information
-        if (not user_uid or user_uid == "unknown") and "_" in video_filename:
-            parts = video_filename.split("_")
-            if len(parts) > 1 and not parts[0].isdigit():
-                # Filename likely has format username_timestamp.avi
-                # Try to extract username and match with a UID
-                print(f"Attempting to find UID from filename: {video_filename}")
-                # You would need additional logic here to map username to UID
-        
         # If still no UID, use a placeholder but log a warning
         if not user_uid or user_uid == "unknown":
             print("⚠️ ERROR: Failed to get valid UID from any source!")
             return {"status": "error", "message": "Cannot upload video without valid UID"}
         
-        # Get the absolute path to the video file
-        video_path = os.path.abspath(video_filename)
-        print(f"Uploading video: {video_path} for user: {user_uid}")
+        # Extract the original filename and username 
+        originalFileName = os.path.basename(video_filename)
+        username = originalFileName.split('_')[0]  # Extract just the username part
+        file_base = os.path.splitext(originalFileName)[0]  # Remove extension
         
-        # Send the video path and UID to the main server
-        payload = {
-            "videoPath": video_path,
-            "uid": user_uid
-        }
+        print(f"Uploading video to Cloudinary: {video_filename} for user: {user_uid}")
         
-        # Make the API call to your main server
-        response = requests.post(
-            SERVER_URL, 
-            json=payload,
-            headers={"Content-Type": "application/json"}
-        )
-        
-        # Check if the upload was successful
-        if response.status_code == 200:
-            result = response.json()
-            print(f"✅ Video successfully processed: {result.get('videoUrl', 'No URL returned')}")
-            return {"status": "success", "message": "Video uploaded successfully", "response": result}
-        else:
-            print(f"❌ Failed to upload video: {response.status_code} - {response.text}")
-            return {"status": "error", "message": f"Server returned status code {response.status_code}", "response": response.text}
+        # Upload directly to Cloudinary
+        try:
+            upload_result = cloudinary.uploader.upload(
+                video_filename,
+                resource_type="video",
+                folder=f"original_videos/{username}",
+                public_id=file_base,
+                overwrite=False
+            )
+            
+            cloudinary_url = upload_result.get('secure_url')
+            print(f"✅ Video uploaded to Cloudinary: {cloudinary_url}")
+            
+            # Now notify the main server with the Cloudinary URL instead of file path
+            payload = {
+                "video_url": cloudinary_url,
+                "uid": user_uid
+            }
+            
+            # Make the API call to the main server
+            response = requests.post(
+                SERVER_URL, 
+                json=payload,
+                headers={"Content-Type": "application/json"}
+            )
+            
+            # Check if the server processing was successful
+            if response.status_code == 200:
+                result = response.json()
+                print(f"✅ Video successfully processed by server: {result.get('videoUrl', 'No URL returned')}")
+                return {"status": "success", "message": "Video uploaded and processed successfully", "response": result}
+            else:
+                print(f"❌ Server processing failed: {response.status_code} - {response.text}")
+                return {"status": "error", "message": f"Server returned status code {response.status_code}", "response": response.text}
+                
+        except Exception as cloud_error:
+            print(f"❌ Cloudinary upload error: {cloud_error}")
+            return {"status": "error", "message": f"Cloudinary upload failed: {str(cloud_error)}"}
     
     except Exception as e:
-        print(f"❌ Error uploading video: {e}")
+        print(f"❌ Error in upload process: {e}")
         return {"status": "error", "message": str(e)}
-
 # 4. Update endpoints to properly handle UID
 @app.route('/verify', methods=['POST'])
 def user_endpoint():
@@ -604,12 +632,6 @@ def user_endpoint():
 
     # Start recording and switch from mainApp.py
     verify_user(name, uid)
-
-    global main_app_process
-    if main_app_process:
-        print("Terminating mainApp.py...")
-        main_app_process.terminate()  # Terminate mainApp.py
-        main_app_process.wait()  # Wait for the process to terminate
 
     return jsonify({"status": "received", "name": name, "uid": uid})
 
@@ -707,15 +729,41 @@ def reset_timer_endpoint():
 @app.route('/logout', methods=['POST'])
 def logout_endpoint():
     """Reset timer and return to mainApp."""
-    global main_app_process, restart_opened
+    global main_app_process, restart_opened, restart_process
 
     print("➡️ Logout request received")  # Debugging log
 
     try:
+        # Stop any recording and reset timer
         stop_timer()
         
-        # Reset restart flag
-        restart_opened = False
+        # Close restart.py if it's running
+        with restart_lock:
+            if restart_process and restart_process.poll() is None:
+                try:
+                    print("Terminating restart.py...")
+                    restart_process.terminate()
+                    restart_process.wait(timeout=5)
+                except (subprocess.TimeoutExpired, Exception) as e:
+                    print(f"Error terminating restart.py: {e}")
+                    try:
+                        restart_process.kill()
+                        restart_process.wait()
+                    except Exception as e2:
+                        print(f"Error force killing restart.py: {e2}")
+                restart_process = None
+            
+            # Also check for and kill any other restart.py instances
+            for proc in psutil.process_iter(attrs=['pid', 'name', 'cmdline']):
+                try:
+                    if proc.info['cmdline'] and any('restart.py' in cmd for cmd in proc.info['cmdline']):
+                        print(f"Found additional restart.py process (PID: {proc.info['pid']}). Terminating...")
+                        psutil.Process(proc.info['pid']).terminate()
+                except Exception as e:
+                    print(f"Error terminating extra restart.py process: {e}")
+                    
+            # Reset restart flag
+            restart_opened = False
 
         # Restart mainApp.py safely
         if main_app_process is None or main_app_process.poll() is not None:
