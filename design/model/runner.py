@@ -6,7 +6,7 @@ import random
 import mediapipe as mp
 from modelLoader import PredictionModule
 from assessment import PostureAssessment
-from detectPerson import PersonDetectionModule  # Import the updated module
+from detectPerson import PersonDetectionModule 
 
 random.seed()
 
@@ -20,7 +20,9 @@ class SmartFit:
         self.mp_drawing = mp.solutions.drawing_utils
         self.mp_drawing_styles = mp.solutions.drawing_styles
         
-        # Initialize the person detection module
+        # Initialize class modules
+        self.pred_module = PredictionModule()
+        self.posture_assessor = PostureAssessment()
         self.person_detector = PersonDetectionModule()
 
     def get_latest_video(self):
@@ -32,9 +34,7 @@ class SmartFit:
         return latest_video
 
     def draw_landmarks(self, image, pose_landmarks):
-        """Draw pose landmarks on the image if available"""
         if pose_landmarks:
-            # Draw the pose landmarks on the image
             self.mp_drawing.draw_landmarks(
                 image,
                 pose_landmarks,
@@ -49,37 +49,44 @@ class SmartFit:
         meta_data = reader.get_meta_data()
         fps = meta_data['fps']
         output_fps = min(22, fps)
-        writer = imageio.get_writer(output_video_path, fps=output_fps)
-
-        # Initialize class modules
-        pred_module = PredictionModule()
-        posture_assessor = PostureAssessment()
+        
+        # Get the first frame to determine dimensions
+        sample_frame = reader.get_data(0)
+        original_height, original_width = sample_frame.shape[:2]
+        
+        # Define 1080p resolution
+        target_height = 1080
+        #target_width = 1920 # Tip: Never do this, gg sa pc mo tas panget rin naman output
+        target_width = int(original_width * (target_height / original_height))
+        
+        # Create writer with specific resolution
+        writer = imageio.get_writer(output_video_path, fps=output_fps, 
+                                macro_block_size=None,
+                                quality=9)  # Higher quality (0-10)
 
         pred_arr = []
         segment_frames = []
-        segment_landmarks = []  # Store landmarks for each frame in segment
-        segment_detection_status = []  # Store detection status for each frame
-        segment_bboxes = []  # Store bounding boxes for each frame
-        segment_ready_status = []  # Store ready for prediction status for each frame
+        segment_landmarks = []
+        segment_detection_status = []
+        segment_bboxes = []
+        segment_ready_status = []
         
-        segment_duration_sec = 4.0  # Duration for each clip
+        segment_duration_sec = 4.0
         segment_frame_count = int(segment_duration_sec * fps)
         current_frame = 0
         skipped_segments = 0
 
-        # Process video frame-by-frame using imageio
         for frame in reader:
-            # Convert to BGR for OpenCV processing
-            frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            # Store original frame for processing (MediaPipe works better on original size)
+            process_frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
             
-            # Detect person in the frame
-            person_detected, bbox, pose_landmarks = self.person_detector.detect_person(frame_bgr)
+            high_res_frame = cv2.resize(frame, (target_width, target_height))
             
-            # Check if ready for prediction (feet are stable)
+            # Detect on the process_frame (original size)
+            person_detected, bbox, pose_landmarks = self.person_detector.detect_person(process_frame)
             ready_for_prediction = person_detected and self.person_detector.is_ready_for_prediction()
             
-            # Store original frame, detection status, bbox, landmarks, and ready status
-            segment_frames.append(frame)
+            segment_frames.append(high_res_frame) # Store 1080p frames
             segment_detection_status.append(person_detected)
             segment_bboxes.append(bbox)
             segment_landmarks.append(pose_landmarks)
@@ -102,7 +109,7 @@ class SmartFit:
                     end_sec = start_sec + segment_duration_sec
 
                     # Predict action based on the current segment
-                    predicted_action = pred_module.predict(input_video_path, start_sec, end_sec)
+                    predicted_action = self.pred_module.predict(input_video_path, start_sec, end_sec)
                     pred_arr.append(predicted_action)  # Append predictions
 
                     # Use the middle frame for posture assessment
@@ -111,7 +118,7 @@ class SmartFit:
                     
                     # Only perform posture assessment if person was detected in this frame
                     if segment_detection_status[mid_idx]:
-                        feedback = posture_assessor.get_landmarks(rep_frame, predicted_action)
+                        feedback = self.posture_assessor.get_landmarks(cv2.cvtColor(rep_frame, cv2.COLOR_RGB2BGR), predicted_action)
                     else:
                         feedback = ["No person detected", "N/A", "N/A"]
                 elif person_detected_majority and not ready_for_prediction_majority:
@@ -123,36 +130,42 @@ class SmartFit:
                     feedback = ["No person detected", "N/A", "N/A"]
                     skipped_segments += 1
                 
-                # Annotations on each frames
+                # Annotations on each frame
                 for i, frm in enumerate(segment_frames):
                     frm_bgr = cv2.cvtColor(frm, cv2.COLOR_RGB2BGR)
 
                     if segment_detection_status[i]:
-                        #frm_bgr = self.person_detector.draw_bounding_box(frm_bgr, segment_bboxes[i]) # Box
-                        frm_bgr = self.draw_landmarks(frm_bgr, segment_landmarks[i]) # Landmarks
+                        # Scale landmarks to high-res if needed
+                        if segment_landmarks[i]:
+                            # Draw the landmarks on high-res frame
+                            frm_bgr = self.draw_landmarks(frm_bgr, segment_landmarks[i])
                     
-                    # Add text annotations
+                    # Add text annotations with larger font size for high-res
                     detection_status = "Person Detected" if segment_detection_status[i] else "No Person Detected"
-                    cv2.putText(frm_bgr, f"Status: {detection_status}", (30, 30),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, 
-                                (0, 255, 0) if segment_detection_status[i] else (0, 0, 255),
-                                1, cv2.LINE_AA)
                     
-                    # Add ready status indicator
+                    # Adjust font size and thickness for 1080p
+                    font_size = 1.0  # Increased from 0.5
+                    thickness = 2    # Increased from 1
+                    
+                    cv2.putText(frm_bgr, f"Status: {detection_status}", (60, 60),
+                                cv2.FONT_HERSHEY_SIMPLEX, font_size, 
+                                (0, 255, 0) if segment_detection_status[i] else (0, 0, 255),
+                                thickness, cv2.LINE_AA)
+                    
                     if segment_detection_status[i]:
                         frm_bgr = self.person_detector.draw_foot_stability_status(frm_bgr)
                     
-                    cv2.putText(frm_bgr, f"Action: {predicted_action}", (30, 50),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
+                    cv2.putText(frm_bgr, f"Action: {predicted_action}", (60, 100),
+                                cv2.FONT_HERSHEY_SIMPLEX, font_size, (0, 255, 0), thickness, cv2.LINE_AA)
                     
-                    cv2.putText(frm_bgr, f"Feedback: {feedback[0]}", (30, 70),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
+                    cv2.putText(frm_bgr, f"Feedback: {feedback[0]}", (60, 140),
+                                cv2.FONT_HERSHEY_SIMPLEX, font_size, (0, 0, 255), thickness, cv2.LINE_AA)
                     
-                    cv2.putText(frm_bgr, f"Hint: {feedback[1]}", (30, 90),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
+                    cv2.putText(frm_bgr, f"Hint: {feedback[1]}", (60, 180),
+                                cv2.FONT_HERSHEY_SIMPLEX, font_size, (0, 0, 255), thickness, cv2.LINE_AA)
                     
-                    cv2.putText(frm_bgr, f"Angle: {feedback[2]}", (30, 120),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
+                    cv2.putText(frm_bgr, f"Angle: {feedback[2]}", (60, 220),
+                                cv2.FONT_HERSHEY_SIMPLEX, font_size, (0, 0, 255), thickness, cv2.LINE_AA)
                     
                     annotated_frame = cv2.cvtColor(frm_bgr, cv2.COLOR_BGR2RGB)
                     writer.append_data(annotated_frame)
@@ -171,7 +184,7 @@ class SmartFit:
         self.file_name = pred_arr
     
     def renameFile(self, arr):
-        # If no predictions were made (no person detected in any segment)
+        # If no predictions were made (no person detected in any segment) return this
         if not arr:
             return "no_person_detected"
         return max(set(arr), key=arr.count)
