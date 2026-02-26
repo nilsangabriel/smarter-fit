@@ -8,8 +8,8 @@
 
   [![Hackathon](https://img.shields.io/badge/hackathon-name-orange.svg)](http://hackathon.url.com) 
   [![Status](https://img.shields.io/badge/status-active-success.svg)]() 
-  [![GitHub Issues](https://img.shields.io/github/issues/kylelobo/The-Documentation-Compendium.svg)](https://github.com/lowlevelape/designproject-29/issues)
-  [![GitHub Pull Requests](https://img.shields.io/github/issues-pr/kylelobo/The-Documentation-Compendium.svg)](https://github.com/lowlevelape/designproject-29/pulls)
+  [![GitHub Issues](https://img.shields.io/github/issues/lowlevelape/designproject-29.svg)](https://github.com/lowlevelape/designproject-29/issues)
+  [![GitHub Pull Requests](https://img.shields.io/github/issues-pr/lowlevelape/designproject-29.svg)](https://github.com/lowlevelape/designproject-29/pulls)
   [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
 
 </div>
